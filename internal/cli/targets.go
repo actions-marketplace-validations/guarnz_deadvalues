@@ -19,10 +19,7 @@ func (g *globals) manifestJobs(file string, t *targetFlags) ([]job, error) {
 	if err != nil {
 		return nil, &exitError{code: 2, err: fmt.Errorf("%s: %w", file, err)}
 	}
-	root := t.repoRoot
-	if root == "" {
-		root = argo.RepoRoot(file)
-	}
+	root := findRoot(t.repoRoot, file)
 	hasApp, hasRelease := false, false
 	for _, o := range objs {
 		hasApp = hasApp || o.Kind == "Application"
@@ -60,6 +57,37 @@ func (g *globals) manifestJobs(file string, t *targetFlags) ([]job, error) {
 		return jobs, nil
 	}
 	return nil, usageErr("%s: no Argo CD Application or Flux HelmRelease found", file)
+}
+
+// repoJobs returns the targets scan builds from file, so --app sees what scan sees: cluster
+// variables, overlay patches, every HelmRelease in the file and a kustomization's helmCharts.
+func (g *globals) repoJobs(file string, t *targetFlags) ([]job, error) {
+	root := findRoot(t.repoRoot, file)
+	if g.crds == nil {
+		g.crds = newCRDSearch(root)
+	}
+	all, _, err := g.dirJobs(root, root, nil)
+	if err != nil {
+		return nil, nil
+	}
+	want := normPath(file)
+	var out []job
+	for _, j := range all {
+		if j.skip != "" || normPath(j.appFile) != want {
+			continue
+		}
+		if err := addExtra(j.vals, t); err != nil {
+			return nil, err
+		}
+		if t.release != "" {
+			j.release = t.release
+		}
+		if t.namespace != "" {
+			j.namespace = t.namespace
+		}
+		out = append(out, j)
+	}
+	return out, nil
 }
 
 // dirJobs collects every target under dir (Applications, standalone HelmReleases and
@@ -179,6 +207,18 @@ func prefixed(label, id string) string {
 		return id
 	}
 	return label + ":" + id
+}
+
+// findRoot returns --repo-root as an absolute path, or the git top-level of near: paths are
+// computed against it, and a relative root such as "." makes them fail.
+func findRoot(flag, near string) string {
+	if flag == "" {
+		return argo.RepoRoot(near)
+	}
+	if abs, err := filepath.Abs(flag); err == nil {
+		return abs
+	}
+	return flag
 }
 
 func relPath(root, p string) string {

@@ -50,7 +50,7 @@ The same values after the chart is bumped to 0.2.0 (by Renovate or by hand), whi
 
 ```
 $ deadvalues diff apps --base origin/main
-example  webapp 0.1.0 → 0.2.0
+example  webapp 0.1.0 → 0.2.0  ·  app 1.20.1 → 2.0.4 (major)
 82 renders in 49ms
 
   BREAKING  labels.team                ALIVE → DEAD
@@ -137,7 +137,7 @@ Only apps whose chart version changed between the two sides are diffed. The outp
 deadvalues scan apps
 
 # Every finding, as a Markdown report
-deadvalues scan apps --details -o markdown --output-file report.md
+deadvalues scan apps --details -o markdown --report-path report.md
 
 # Only the apps whose files changed in this branch
 deadvalues scan apps --changed-since origin/main
@@ -170,7 +170,7 @@ Removes keys by deleting only their lines, so comments and formatting stay intac
 | `check` / `scan` | Meaning |
 |---|---|
 | `ALIVE` | The key changes the rendered manifests |
-| `DEAD` | The chart ignores the key |
+| `DEAD` | The chart ignores the key with your values; the detail says if a template reads it under another condition, or if no template mentions it |
 | `CONDITIONAL` | Only has an effect when `<x>.enabled=true`, or when the cluster serves an API |
 | `REDUNDANT` | Equal to the chart default (or to a fallback in the template) |
 | `GROUP` | Only has an effect together with its siblings (`if or .a .b`) |
@@ -184,7 +184,7 @@ Removes keys by deleting only their lines, so comments and formatting stay intac
 | `CHANGED` | A default you do not set changed and alters the manifests |
 | `FIXED` | Was dead, works now |
 
-Exit code `1` means findings at or above `--fail-on` (`dead` for `check`/`scan`, `breaking` for `diff`), `2` a usage or render error.
+Exit code `1` means findings at or above `--fail-on` (`dead` for `check`/`scan`, `breaking` for `diff`), `2` a usage or render error; `--fail-on-error=false` reports a chart that cannot be rendered or downloaded without exiting 2.
 
 ## GitHub Action
 
@@ -221,7 +221,7 @@ No script is needed around it: the action installs the release matching its ref,
 
 ```yaml
 - uses: guarnz/deadvalues/setup@v0
-- run: deadvalues scan apps -o sarif --output-file results.sarif --fail-on none
+- run: deadvalues scan apps --report-path results.sarif --fail-on none
 ```
 
 `args` runs your own command with the same report; `setup` only installs the binary. Inputs, outputs and the report format are in [docs/github-action.md](https://github.com/guarnz/deadvalues/blob/main/docs/github-action.md).

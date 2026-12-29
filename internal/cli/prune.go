@@ -13,7 +13,6 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
-	"github.com/guarnz/deadvalues/internal/argo"
 	"github.com/guarnz/deadvalues/internal/probe"
 	"github.com/guarnz/deadvalues/internal/prune"
 	"github.com/guarnz/deadvalues/internal/report"
@@ -54,10 +53,7 @@ diff first.`,
 
 			var shared map[string][]string
 			if t.app != "" {
-				root := t.repoRoot
-				if root == "" {
-					root = argo.RepoRoot(t.app)
-				}
+				root := findRoot(t.repoRoot, t.app)
 				shared = g.otherUsers(t.app, root)
 			}
 
@@ -74,8 +70,9 @@ diff first.`,
 			var order []string
 			readOnly := func(o values.Origin) bool { return o.ReadOnly }
 			type done struct {
-				j   job
-				res *probe.Result
+				j       job
+				res     *probe.Result
+				ignored func([]string) bool
 			}
 			var analyzed []done
 			skipped := map[string]bool{}
@@ -91,8 +88,8 @@ diff first.`,
 				if err != nil {
 					return &exitError{code: 2, err: err}
 				}
-				analyzed = append(analyzed, done{j, a.result})
-				ignored := g.ignorer(j.app)
+				ignored := g.ignorer(j.app, a.renderer.Name())
+				analyzed = append(analyzed, done{j, a.result, ignored})
 				for _, f := range a.result.Findings {
 					ok := prunable(f.Status, only, includeConditional) && !ignored(f.Path)
 					origins := j.vals.ExactOrigins(f.Path)
@@ -134,7 +131,7 @@ diff first.`,
 				}
 			}
 			for _, d := range analyzed {
-				ignored := g.ignorer(d.j.app)
+				ignored := d.ignored
 				for _, k := range order {
 					v := votes[k]
 					if !v.agree || !loads(d.j, v.file) {

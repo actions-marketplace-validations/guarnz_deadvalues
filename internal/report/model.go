@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/Masterminds/semver/v3"
 	"github.com/guarnz/deadvalues/internal/compare"
 	"github.com/guarnz/deadvalues/internal/diff"
 	"github.com/guarnz/deadvalues/internal/probe"
@@ -61,13 +63,25 @@ type Check struct {
 	Error    string `json:"error,omitempty"`
 }
 
-// ResolveShared handles values files loaded by several targets: a key with no effect
-// in one chart but used by another chart loading the same file is not reported.
+// ResolveShared handles values files and patches several targets load: a key with no effect
+// in one chart but used by another chart through the same file is not reported.
 func ResolveShared(cs []*Check) {
 	users := map[string][]*Check{}
+	add := func(f string, c *Check) {
+		if !slices.Contains(users[f], c) {
+			users[f] = append(users[f], c)
+		}
+	}
 	for _, c := range cs {
 		for _, f := range c.Values {
-			users[f] = append(users[f], c)
+			add(f, c)
+		}
+		for _, k := range c.Keys {
+			for _, o := range k.Origins {
+				if o.IsFile && o.Prefix != nil {
+					add(o.File, c)
+				}
+			}
 		}
 	}
 	for _, c := range cs {
@@ -137,13 +151,13 @@ func contains(xs []string, x string) bool {
 
 func usedElsewhere(c *Check, k *Key, users map[string][]*Check) string {
 	for _, o := range k.Origins {
-		// Values embedded in a manifest (a HelmRelease's spec.values) belong
-		// to that release only, even when other releases share the file.
-		if !o.IsFile || o.Prefix != nil {
+		if !o.IsFile {
 			return ""
 		}
 		for _, other := range users[o.File] {
-			if other == c {
+			// Values inside a manifest are shared only line by line, as a patch several releases
+			// include; a HelmRelease's own spec.values belongs to it alone.
+			if other == c || (o.Prefix != nil && !other.setsAt(o)) {
 				continue
 			}
 			if s, ok := other.status(k.Path); ok && s.Effective() {
@@ -152,6 +166,15 @@ func usedElsewhere(c *Check, k *Key, users map[string][]*Check) string {
 		}
 	}
 	return ""
+}
+
+func (c *Check) setsAt(o values.Origin) bool {
+	for _, k := range c.Keys {
+		if slices.ContainsFunc(k.Origins, func(x values.Origin) bool { return x.File == o.File && x.Doc == o.Doc && x.Line == o.Line }) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Check) status(path []string) (probe.Status, bool) {
@@ -271,10 +294,20 @@ func findingDetail(f probe.Finding) string {
 		}
 		return "= chart default " + short(f.Default)
 	case probe.Dead:
-		if !f.HasDefault {
-			return short(f.Value) + "  (key not in chart values.yaml)"
+		why := "no effect with the current values"
+		switch {
+		case f.ReadIn != "":
+			why = "read in " + f.ReadIn + " only under a condition the current values do not meet"
+		case f.Unread:
+			why = "no template mentions it"
 		}
-		return short(f.Value) + "  (chart default " + outline(f.Default) + "; no effect with the current values)"
+		if !f.HasDefault {
+			if f.ReadIn == "" {
+				return short(f.Value) + "  (key not in chart values.yaml)"
+			}
+			return short(f.Value) + "  (key not in chart values.yaml; " + why + ")"
+		}
+		return short(f.Value) + "  (chart default " + outline(f.Default) + "; " + why + ")"
 	case probe.Conditional:
 		if len(f.RequiresAPI) > 0 {
 			return short(f.Value) + "  (only when the cluster serves " + strings.Join(f.RequiresAPI, " + ") + ")"
@@ -340,17 +373,45 @@ type Change struct {
 }
 
 type Diff struct {
-	App     string         `json:"app"`
-	AppFile string         `json:"appFile,omitempty"`
-	Chart   string         `json:"chart"`
-	From    string         `json:"from"`
-	To      string         `json:"to"`
-	Values  []string       `json:"values"`
-	Renders int64          `json:"renders"`
-	Millis  int64          `json:"durationMs"`
-	Changes []Change       `json:"changes"`
-	Counts  map[string]int `json:"counts"`
-	Error   string         `json:"error,omitempty"`
+	App        string         `json:"app"`
+	AppFile    string         `json:"appFile,omitempty"`
+	Chart      string         `json:"chart"`
+	From       string         `json:"from"`
+	To         string         `json:"to"`
+	AppVersion *AppVersion    `json:"appVersion,omitempty"`
+	Values     []string       `json:"values"`
+	Renders    int64          `json:"renders"`
+	Millis     int64          `json:"durationMs"`
+	Changes    []Change       `json:"changes"`
+	Counts     map[string]int `json:"counts"`
+	Error      string         `json:"error,omitempty"`
+}
+
+// AppVersion is the appVersion of Chart.yaml before and after a bump that changes it.
+type AppVersion struct {
+	From  string `json:"from"`
+	To    string `json:"to"`
+	Major bool   `json:"major,omitempty"`
+}
+
+// NewAppVersion is nil when the appVersion is missing on a side or did not change.
+func NewAppVersion(from, to string) *AppVersion {
+	if from == "" || to == "" || from == to {
+		return nil
+	}
+	a := &AppVersion{From: from, To: to}
+	old, err1 := semver.NewVersion(from)
+	cur, err2 := semver.NewVersion(to)
+	a.Major = err1 == nil && err2 == nil && old.Major() != cur.Major()
+	return a
+}
+
+func (a *AppVersion) String() string {
+	s := "app " + a.From + " → " + a.To
+	if a.Major {
+		s += " (major)"
+	}
+	return s
 }
 
 func NewDiff(app, appFile, chart, from, to string, set *values.Set, ts []diff.Transition, renders int64, ignored func([]string) bool, took time.Duration) *Diff {
@@ -474,7 +535,22 @@ type Explain struct {
 	Changes []compare.Change `json:"changes"`
 	// Required is why the render breaks without the key.
 	Required string `json:"required,omitempty"`
-	Error    string `json:"error,omitempty"`
+	// Group is the map to remove with the key when that changes nothing: it is dead with it.
+	Group       string   `json:"group,omitempty"`
+	When        string   `json:"when,omitempty"`
+	MissingAPIs []string `json:"missingAPIs,omitempty"`
+	Error       string   `json:"error,omitempty"`
+}
+
+// Situation says when the changes or the requirement apply, after a space, or nothing.
+func (e *Explain) Situation() string {
+	switch e.When {
+	case "upgrade":
+		return " on an upgrade (as Flux and helm upgrade render)"
+	case "bootstrap":
+		return " while the cluster does not serve " + strings.Join(e.MissingAPIs, ", ") + " yet (before its CRDs are installed)"
+	}
+	return ""
 }
 
 func short(v interface{}) string {

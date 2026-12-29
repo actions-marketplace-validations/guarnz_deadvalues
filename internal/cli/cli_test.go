@@ -10,13 +10,21 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/guarnz/deadvalues/internal/report"
+	"github.com/guarnz/deadvalues/internal/retry"
 )
 
 var update = flag.Bool("update", false, "rewrite golden files")
+
+func TestMain(m *testing.M) {
+	retry.Delays = []time.Duration{0, 0}
+	os.Exit(m.Run())
+}
 
 const (
 	casesChart  = "../../testdata/charts/cases"
@@ -163,9 +171,10 @@ func TestCheckAPIVersions(t *testing.T) {
 	}
 }
 
-func TestDeclaredAPIKeepsBootstrapKeys(t *testing.T) {
-	dir := t.TempDir()
-	chart := filepath.Join(dir, "chart")
+// bootstrapChart writes a chart whose serviceMonitor.trustCRDsExist only matters while the
+// cluster does not serve monitoring.coreos.com/v1, as cilium's.
+func bootstrapChart(t *testing.T, chart string) {
+	t.Helper()
 	writeFile(t, filepath.Join(chart, "Chart.yaml"), "apiVersion: v2\nname: repro\nversion: 0.1.0\n")
 	writeFile(t, filepath.Join(chart, "values.yaml"), "serviceMonitor:\n  enabled: false\n  trustCRDsExist: false\n")
 	writeFile(t, filepath.Join(chart, "templates", "validate.yaml"), `{{- if .Values.serviceMonitor.enabled }}
@@ -177,6 +186,12 @@ func TestDeclaredAPIKeepsBootstrapKeys(t *testing.T) {
 {{- end }}
 `)
 	writeFile(t, filepath.Join(chart, "templates", "configmap.yaml"), "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\ndata:\n  monitored: {{ .Values.serviceMonitor.enabled | quote }}\n")
+}
+
+func TestDeclaredAPIKeepsBootstrapKeys(t *testing.T) {
+	dir := t.TempDir()
+	chart := filepath.Join(dir, "chart")
+	bootstrapChart(t, chart)
 	vals := filepath.Join(dir, "values.yaml")
 	writeFile(t, vals, "serviceMonitor:\n  enabled: true\n  trustCRDsExist: true\n")
 	status := func(out string) string {
@@ -197,6 +212,144 @@ func TestDeclaredAPIKeepsBootstrapKeys(t *testing.T) {
 	out, _ = runCLI(t, "check", "--chart", chart, "-f", vals, "-o", "json", "--fail-on", "none")
 	if s := status(out); s != "REQUIRED" {
 		t.Errorf("without the API, trustCRDsExist = %s, want REQUIRED", s)
+	}
+}
+
+func TestDeadDetailSaysWhetherTheChartReadsTheKey(t *testing.T) {
+	dir := t.TempDir()
+	chart := filepath.Join(dir, "chart")
+	writeFile(t, filepath.Join(chart, "Chart.yaml"), "apiVersion: v2\nname: web\nversion: 0.1.0\n")
+	writeFile(t, filepath.Join(chart, "values.yaml"), "mode: a\nextra: b\nlegacy:\n  timeout: 30\nlabels: {}\n")
+	writeFile(t, filepath.Join(chart, "templates", "cm.yaml"), "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\n"+
+		"  labels:\n    {{- range $k, $v := .Values.labels }}\n    {{- if ne $k \"skip\" }}\n    {{ $k }}: {{ $v | quote }}\n    {{- end }}\n    {{- end }}\n"+
+		"data:\n  mode: {{ .Values.mode | quote }}\n  {{- if eq .Values.mode \"b\" }}\n  extra: {{ .Values.extra | quote }}\n  {{- end }}\n")
+	vals := filepath.Join(dir, "values.yaml")
+	writeFile(t, vals, "mode: a\nextra: c\nlegacy:\n  timeout: 60\nlabels:\n  skip: yes\n")
+	out, _ := runCLI(t, "check", "--chart", chart, "-f", vals, "-o", "json", "--fail-on", "none")
+	_, keys := statuses(t, out)
+	for key, want := range map[string]string{
+		"extra":          "read in web/templates/cm.yaml only under a condition the current values do not meet",
+		"legacy.timeout": "no template mentions it",
+		"labels.skip":    "(key not in chart values.yaml)",
+	} {
+		if k := keys[key]; k.Status != "DEAD" || !strings.Contains(k.Detail, want) {
+			t.Errorf("%s = %+v, want DEAD with %q", key, k, want)
+		}
+	}
+	if strings.Contains(keys["labels.skip"].Detail, "no template mentions it") {
+		t.Error("labels is read by a range, so its keys are never said to go unmentioned")
+	}
+}
+
+func TestExplainNamesTheDeadGroup(t *testing.T) {
+	dir := t.TempDir()
+	chart := filepath.Join(dir, "chart")
+	writeFile(t, filepath.Join(chart, "Chart.yaml"), "apiVersion: v2\nname: probes\nversion: 0.1.0\n")
+	writeFile(t, filepath.Join(chart, "values.schema.json"), `{"type": "object", "properties": {"probe": {"type": "object", "required": ["port"]}}}`)
+	writeFile(t, filepath.Join(chart, "templates", "cm.yaml"), "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: x\ndata:\n  name: {{ .Values.name | quote }}\n")
+	vals := filepath.Join(dir, "values.yaml")
+	writeFile(t, vals, "name: web\nprobe:\n  port: 80\n  path: /\n")
+
+	out, _ := runCLI(t, "explain", "probe.port", "--chart", chart, "-f", vals, "-o", "json")
+	var e struct{ Group, Required string }
+	if err := decodeReport(out, &e); err != nil || e.Group != "probe" || e.Required == "" {
+		t.Errorf("probe.port cannot go alone, but probe can: want group probe (%v)\n%s", err, out)
+	}
+	out, _ = runCLI(t, "explain", "probe.port", "--chart", chart, "-f", vals, "--color", "never")
+	if !strings.Contains(out, "has no effect: removing probe with everything in it changes nothing") {
+		t.Errorf("table:\n%s", out)
+	}
+}
+
+func TestSkipInTheConfig(t *testing.T) {
+	root := t.TempDir()
+	copyDir(t, casesChart, filepath.Join(root, "charts", "cases"))
+	app := func(dir, name string) {
+		writeFile(t, filepath.Join(root, dir, name+".yaml"), "apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: "+name+
+			"\nspec:\n  source:\n    repoURL: https://example.com/repo\n    path: charts/cases\n    helm:\n      values: |\n        name: "+name+"\n")
+	}
+	app("apps", "one")
+	app("apps", "two")
+	app("apps", "three")
+	app("legacy", "old")
+	cfg := filepath.Join(root, ".deadvalues.yaml")
+	writeFile(t, cfg, "skip:\n  - one\n  - legacy\n")
+	t.Chdir(t.TempDir())
+	out, _ := runWithConfig(t, cfg, "scan", root, "--repo-root", root, "--skip", "two", "-o", "json", "--fail-on", "none")
+	var names []string
+	for _, c := range decodeChecks(t, out) {
+		names = append(names, c.App)
+	}
+	if !slices.Equal(names, []string{"three"}) {
+		t.Errorf("apps %v, want three: one by name and legacy/ as a directory from the config, two from --skip", names)
+	}
+}
+
+// upgradeChart writes a chart whose hook.enabled only matters on an upgrade, and that fails to
+// upgrade without a password, as the Bitnami charts do.
+func upgradeChart(t *testing.T, dir string) {
+	t.Helper()
+	writeFile(t, filepath.Join(dir, "Chart.yaml"), "apiVersion: v2\nname: hooks\nversion: 0.1.0\n")
+	writeFile(t, filepath.Join(dir, "values.yaml"), "name: app\npassword: \"\"\nhook:\n  enabled: true\n")
+	writeFile(t, filepath.Join(dir, "templates", "configmap.yaml"), "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {{ .Values.name }}\n")
+	writeFile(t, filepath.Join(dir, "templates", "hook.yaml"), "{{- if .Values.hook.enabled }}{{- if .Release.IsUpgrade }}\napiVersion: batch/v1\nkind: Job\nmetadata:\n  name: pre-upgrade\n{{- end }}{{- end }}\n")
+	writeFile(t, filepath.Join(dir, "templates", "validate.yaml"), "{{- if and .Release.IsUpgrade (not .Values.password) }}{{ fail \"password is required on upgrade\" }}{{ end }}\n")
+}
+
+func TestKeysOnlyAnUpgradeReads(t *testing.T) {
+	dir := t.TempDir()
+	chart := filepath.Join(dir, "chart")
+	upgradeChart(t, chart)
+	for _, tt := range []struct{ values, hook string }{
+		{"name: web\npassword: secret\nhook:\n  enabled: false\nunused: 1\n", "ALIVE"},
+		{"name: web\nhook:\n  enabled: false\nunused: 1\n", "DEAD"},
+	} {
+		vals := filepath.Join(dir, "values.yaml")
+		writeFile(t, vals, tt.values)
+		out, _ := runCLI(t, "check", "--chart", chart, "-f", vals, "-o", "json", "--fail-on", "none")
+		_, keys := statuses(t, out)
+		if s := keys["hook.enabled"].Status; s != tt.hook {
+			t.Errorf("hook.enabled = %s, want %s (an upgrade %s render)\n%s", s, tt.hook, map[string]string{"ALIVE": "can", "DEAD": "cannot"}[tt.hook], out)
+		}
+		if s := keys["unused"].Status; !strings.HasPrefix(s, "DEAD") {
+			t.Errorf("unused = %s: no render reads it", s)
+		}
+	}
+}
+
+func TestExplainSaysWhenTheKeyMatters(t *testing.T) {
+	dir := t.TempDir()
+	upgrade, bootstrap := filepath.Join(dir, "upgrade"), filepath.Join(dir, "bootstrap")
+	upgradeChart(t, upgrade)
+	bootstrapChart(t, bootstrap)
+	upVals, bootVals := filepath.Join(dir, "up.yaml"), filepath.Join(dir, "boot.yaml")
+	writeFile(t, upVals, "name: web\npassword: secret\nhook:\n  enabled: false\n")
+	writeFile(t, bootVals, "serviceMonitor:\n  enabled: true\n  trustCRDsExist: true\n")
+	api, checked := "monitoring.coreos.com/v1/ServiceMonitor", "monitoring.coreos.com/v1"
+
+	type explained struct {
+		When, Required string
+		MissingAPIs    []string
+		Changes        []struct{ Object string }
+	}
+	var e explained
+	out, _ := runCLI(t, "explain", "hook.enabled", "--chart", upgrade, "-f", upVals, "-o", "json")
+	if err := decodeReport(out, &e); err != nil || e.When != "upgrade" || len(e.Changes) == 0 {
+		t.Errorf("hook.enabled only changes an upgrade: want when upgrade with changes (%v)\n%s", err, out)
+	}
+	e = explained{}
+	out, _ = runCLI(t, "explain", "name", "--chart", upgrade, "-f", upVals, "-o", "json")
+	if err := decodeReport(out, &e); err != nil || e.When != "" || len(e.Changes) == 0 {
+		t.Errorf("name changes every render: want no when (%v)\n%s", err, out)
+	}
+	e = explained{}
+	out, _ = runCLI(t, "explain", "serviceMonitor.trustCRDsExist", "--chart", bootstrap, "-f", bootVals, "-o", "json", "--api-versions", api)
+	if err := decodeReport(out, &e); err != nil || e.When != "bootstrap" || e.Required == "" || !slices.Contains(e.MissingAPIs, checked) {
+		t.Errorf("trustCRDsExist only matters before the CRDs: want when bootstrap, required, %s missing (%v)\n%s", checked, err, out)
+	}
+	out, _ = runCLI(t, "explain", "serviceMonitor.trustCRDsExist", "--chart", bootstrap, "-f", bootVals, "--api-versions", api, "--color", "never")
+	if !strings.Contains(out, "is required while the cluster does not serve "+checked+" yet") {
+		t.Errorf("table:\n%s", out)
 	}
 }
 
@@ -258,6 +411,12 @@ func TestFailOnAndIgnore(t *testing.T) {
 	if !strings.Contains(out, "2 ignored") {
 		t.Errorf("summary should count ignored keys:\n%s", out)
 	}
+	for chart, want := range map[string]int{"cases": 0, "other": 1} {
+		writeFile(t, cfg, "ignore:\n  - chart: "+chart+"\n    keys:\n      - service.prot\n      - monitoring\n")
+		if out, code := runWithConfig(t, cfg, "check", "--chart", casesChart, "-f", casesValues, "--color", "never"); code != want {
+			t.Errorf("ignore for chart %s: exit %d, want %d\n%s", chart, code, want, out)
+		}
+	}
 
 	cfg2 := filepath.Join(t.TempDir(), ".deadvalues.yaml")
 	if err := os.WriteFile(cfg2, []byte("failOn: none\n"), 0o644); err != nil {
@@ -268,6 +427,14 @@ func TestFailOnAndIgnore(t *testing.T) {
 	}
 	if _, code := runWithConfig(t, cfg2, "check", "--chart", casesChart, "-f", casesValues, "--fail-on", "dead"); code != 1 {
 		t.Errorf("--fail-on overrides config: exit %d, want 1", code)
+	}
+	writeFile(t, cfg2, "failOn: false\n")
+	if _, code := runWithConfig(t, cfg2, "check", "--chart", casesChart, "-f", casesValues); code != 0 {
+		t.Errorf("failOn: false in the config is none: exit %d, want 0", code)
+	}
+	writeFile(t, cfg2, "failOn: true\n")
+	if _, code := runWithConfig(t, cfg2, "check", "--chart", casesChart, "-f", casesValues); code != 2 {
+		t.Errorf("failOn: true is not a level: exit %d, want 2", code)
 	}
 }
 

@@ -2,6 +2,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -17,9 +18,12 @@ const FileName = ".deadvalues.yaml"
 type Config struct {
 	KubeVersion string   `json:"kubeVersion"`
 	APIVersions []string `json:"apiVersions"`
-	FailOn      string   `json:"failOn"`
-	Ignore      []Ignore `json:"ignore"`
-	Flux        Flux     `json:"flux"`
+	FailOn      Level    `json:"failOn"`
+	FailOnError *bool    `json:"failOnError"`
+	// Skip adds to --skip: apps by name, or directories relative to the file.
+	Skip   []string `json:"skip"`
+	Ignore []Ignore `json:"ignore"`
+	Flux   Flux     `json:"flux"`
 }
 
 // Flux holds values for ${var} placeholders that Flux postBuild
@@ -28,11 +32,28 @@ type Flux struct {
 	Substitute map[string]string `json:"substitute"`
 }
 
-// Ignore accepts keys on purpose, for every app when App is empty. Keys are dotted
-// patterns: `*` is one segment, `**` any number, and a map pattern covers its keys.
+// Ignore accepts keys on purpose, in the apps named App, those of Chart, or every app when both
+// are empty. Keys are dotted patterns: `*` is one segment, `**` any number, a map its keys.
 type Ignore struct {
-	App  string   `json:"app"`
-	Keys []string `json:"keys"`
+	App   string   `json:"app"`
+	Chart string   `json:"chart"`
+	Keys  []string `json:"keys"`
+}
+
+// Level is a failOn level; YAML false, unquoted, reads as none.
+type Level string
+
+func (l *Level) UnmarshalJSON(data []byte) error {
+	if string(data) == "false" {
+		*l = "none"
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return fmt.Errorf("failOn must be a level or false, got %s", data)
+	}
+	*l = Level(s)
+	return nil
 }
 
 // Load reads path. A missing file is an error only when required is true.
@@ -53,9 +74,10 @@ func Load(p string, required bool) (*Config, error) {
 
 func Default(repoRoot string) string { return filepath.Join(repoRoot, FileName) }
 
-func (c *Config) Ignored(app string, key []string) bool {
+// Ignored reports whether an ignore entry covers key in app, whose chart is named chart.
+func (c *Config) Ignored(app, chart string, key []string) bool {
 	for _, ig := range c.Ignore {
-		if ig.App != "" && ig.App != app {
+		if (ig.App != "" && ig.App != app) || (ig.Chart != "" && ig.Chart != chart) {
 			continue
 		}
 		for _, pattern := range ig.Keys {
@@ -67,15 +89,34 @@ func (c *Config) Ignored(app string, key []string) bool {
 	return false
 }
 
-// Match reports whether pattern matches key or one of its ancestors.
+// Match reports whether pattern matches key or one of its ancestors. A pattern without wildcards
+// also matches the key as reports print it, so a key with dots, as a label name, can be copied.
 func Match(pattern string, key []string) bool {
-	pat := strings.Split(pattern, ".")
+	plain := !strings.ContainsAny(pattern, `*?[\`)
+	pat := splitPattern(pattern)
 	for i := 1; i <= len(key); i++ {
-		if match(pat, key[:i]) {
+		if (plain && strings.Join(key[:i], ".") == pattern) || match(pat, key[:i]) {
 			return true
 		}
 	}
 	return false
+}
+
+// splitPattern splits pattern at the dots no backslash escapes; path.Match then reads `\.` as a
+// dot inside a segment.
+func splitPattern(pattern string) []string {
+	var out []string
+	start := 0
+	for i := 0; i < len(pattern); i++ {
+		switch pattern[i] {
+		case '\\':
+			i++
+		case '.':
+			out = append(out, pattern[start:i])
+			start = i + 1
+		}
+	}
+	return append(out, pattern[start:])
 }
 
 func match(pat, key []string) bool {

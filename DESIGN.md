@@ -110,7 +110,7 @@ If removing a map changes the output but no child alone does (`{{ if or .a .b }}
 |---|---|---|
 | Your value equals the default in the chart's `values.yaml` (or is `null` with no default) | The default already does the same | `REDUNDANT` |
 | A **sentinel** value (another string, `!bool`, number+7919, an empty or one-item list, or the same list with every leaf replaced) changes the output | The chart reads the key; your value matches a fallback in the template (`default "X" .Values.y`) | `REDUNDANT (implicit)` |
-| Turning on a disabled `enabled` flag (next to the key, on an ancestor, or any `*.enabled: false` the user set), or all the disabled ones on its ancestors together (`hubble.enabled` and `hubble.relay.enabled`), makes the key matter | The key only matters with the feature on | `CONDITIONAL` |
+| Turning on a disabled `enabled` flag (next to the key, on an ancestor, or any `*.enabled: false` the user set), or all the disabled ones on its ancestors together (`hubble.enabled` and `hubble.relay.enabled`), makes the key matter: its removal changes the output, or breaks the render (a probe `port` the schema requires with `httpGet`) | The key only matters with the feature on | `CONDITIONAL` |
 | Declaring an API the chart checks with `.Capabilities.APIVersions.Has` (or `has ... .Capabilities.APIVersions`) makes the key matter | The key only matters when the cluster serves that API | `CONDITIONAL` |
 | None of the above | The chart does not read the key | `DEAD` |
 
@@ -132,7 +132,7 @@ A `global-values.yaml` loaded by ten charts is dead in some and alive in others.
 - `check --app` sees one app, so it cannot decide: keys from a file other apps load are `SHARED`, never fail, and point to `scan`.
 - `prune` removes a key from a file only when every analyzed app that loads the file agrees. `prune --app` never edits a file another app loads; it points to `prune -f <file>`.
 
-"Other apps" means the whole repository, Argo CD and Flux, with the same resolution as `-f`, so apps spread over `apps/`, `clusters/` or `bootstrap/` are found. Values embedded in a manifest (a HelmRelease's `spec.values`) are never shared: two HelmReleases in one file have separate blocks.
+"Other apps" means the whole repository, Argo CD and Flux, with the same resolution as `-f`, so apps spread over `apps/`, `clusters/` or `bootstrap/` are found. Values embedded in a manifest (a HelmRelease's `spec.values`) are shared only line by line: a base that several clusters apply, or a patch several releases include, sets the same line in each, so `scan` judges it against all of them, while two HelmReleases in one file have separate blocks. With Flux variables a base line can be redundant in one cluster and needed in another; reporting it in the first would have `prune` delete what the second uses.
 
 ### Charts in memory
 
@@ -156,6 +156,7 @@ A chart without its `charts/` directory renders almost nothing, so the dependenc
 - Both sides are extracted with `git archive` into temporary directories, so the working tree is never touched and a branch can be reviewed without checking it out.
 - The values of the "after" side are used for both versions: the question is what the new chart does to the values you are about to ship.
 - A ref missing locally is looked up on `origin` (`renovate/x` finds `origin/renovate/x`). If most versions go down, a note warns that the sides were probably swapped.
+- A bump that changes the chart's `appVersion` shows it in the header, marked `(major)` across a major version. It is a warning, not a finding: deadvalues judges the values, and a major app upgrade can hide behind a chart minor with nothing but an image tag changing, as Vault 1.20 → 2.0 in chart 0.30.1 → 0.34.1.
 
 **By directory.** Renovate bumps the version in different places: an Application's `targetRevision`, a HelmRelease `version`, an `OCIRepository` tag in another file, an overlay patch. Instead of handling each, `diff <dir>` resolves the targets of the directory in both trees, pairs them by identity (Application + source, or HelmRelease namespace/name) and diffs only those whose chart version changed. `-f` alone does the same for the apps that load the file.
 
@@ -174,6 +175,7 @@ The Flux reader produces the same target as the Argo one. The field-by-field rul
 - **What stays outside.** `${var}` placeholders get the `postBuild` variables of the Flux `Kustomization` that applies the directory and the values in `.deadvalues.yaml`, and are otherwise left as text; `valuesFrom` sources not in the repository or SOPS-encrypted are not read: their `targetPath` gets a placeholder where the chart has no default, and a note says so; a Flux `Kustomization` whose source is not this repository (`ExternalArtifact`, `OCIRepository`, another git repository) is not followed.
 - **CRDs in the repository.** `internal/cli/crds.go` runs only when a chart checks an API that nothing declares, so an app that needs none pays nothing. It reads cheap sources first and stops when every missing API is found: plain CRDs, then `crds/`, then templates, by text, rendering only the charts that mention the group, because `crds.enabled` decides whether the CRD exists. It searches every app of the repository, even with `--only`, and is limited to the cluster: a CRD of another cluster would turn a dead key into a false `ALIVE`. That is also why a line says which APIs were assumed.
 - **Keys for a first install.** A served API is not served from day one: before its CRDs exist, a chart can fail without a key like cilium's `trustCRDsExist`. For every API the chart checks that comes from the repository or from `apiVersions`, a `DEAD` key is tried again on a renderer without that group/version; if removing it then breaks or changes the render, it is `ALIVE`. A failure the API does not fix, such as a schema that needs the key, keeps it `DEAD`.
+- **Keys for an upgrade.** deadvalues renders an install, so a key read only under `.Release.IsUpgrade` (openebs' `preUpgradeHook.enabled`) looks dead, while Flux reads it on every upgrade. Charts that mention `.Release.IsUpgrade` retry dead keys on an upgrade render, as for first-install keys; Argo CD jobs skip it (`installOnly`), and a chart that cannot render the upgrade, such as Bitnami's without passwords, stays as it was.
 - **`--changed-since` compares results.** Besides the changed files, the targets are built at the merge base and paired by identity, as `diff <dir>` does; an app is picked when its chart, final values, release or namespace differ. Selecting by files alone misses a version in another file, and selecting every child of a changed parent turns a comment in `cluster-settings` into a full scan. What deadvalues analyzes depends only on those four things, so comparing them is exact.
 - **The Flux graph.** `internal/flux/graph.go` does what the kustomize-controller does: from each cluster root it builds a `Kustomization` with its `spec`, reads the `Kustomization`s of the output, already patched and substituted by the parent, and goes on. That replaces guessing from directories: the same base gets one app per cluster, each with its variables, and an aggregating `kustomization.yaml` Flux never applies is not built. Roots are declared (`FluxInstance`, `flux-instance` values, `gotk-sync`) or inferred (orphans). "Not applied" is only claimed when the roots are declared, every build worked and no `ResourceSet` generates `Kustomization`s, because a false claim would hide an app; otherwise what the graph does not reach goes through the old directory path, so nothing gets worse. A subdirectory that an `OCIRepository` applies goes the same way on its own, as the artifact is likely a build of the repository and the graph does not read it.
 
@@ -181,11 +183,13 @@ The Flux reader produces the same target as the Argo one. The field-by-field rul
 
 ## 7. Outputs
 
-- **One analysis, several writers.** Every format is written from the same result. `--output-file FORMAT=FILE` adds a report without replacing stdout, so CI gets Markdown for the pull request, SARIF for code scanning and the table in the log from one run.
-- **`--output-file` exists because of PowerShell.** `>` decodes the output of other programs with the console code page and corrupts UTF-8 (`—` becomes `ÔÇö`). deadvalues writes the file itself, always UTF-8 and uncolored.
+- **One analysis, several writers.** Every format is written from the same result. `-o table,markdown,sarif --report` keeps the table on screen and writes the others to files, so CI gets Markdown for the pull request, SARIF for code scanning and the table in the log from one run.
+- **`-o` is the format, `--report` the files.** `-o` stays one format on stdout without `--report`, as in Helm and kubectl, so `-o json | jq` keeps working; `--report-path` takes a directory, a base name or one file, as `nmap -oA` and Dependency-Check's `--out` do. Files are named `<command>-<date>`: the time is inside the report, and a second run on the same day replaces the first instead of piling up. `--output-file FORMAT=FILE`, the first form, is still accepted but hidden: the GitHub Action passes it, so the action also works with a release before `--report`.
+- **Files because of PowerShell.** `>` decodes the output of other programs with the console code page and corrupts UTF-8 (`—` becomes `ÔÇö`). deadvalues writes the file itself, always UTF-8 and uncolored.
 - **Exact lines.** The values are parsed twice: into a `map` for Helm and as `yaml.v3` nodes for positions. `github` annotations and SARIF point to the line of the key.
 - **Markdown without emoji.** Statuses are plain text and the ones that fail by default (`DEAD`, `BREAKING`) are bold. Color belongs to whatever shows the report; the GitHub Action adds a GitHub alert on top.
 - **Relative paths.** Every output, JSON included, uses paths relative to the current directory.
+- **Network retries.** In CI, a registry or CDN that hiccups would turn a pull request red for no reason of its own. `internal/retry` repeats chart downloads, OCI tag listings and renders (a schema can `$ref` a URL) after 2, 5 and 10 s, only for failures that can pass: timeouts, dropped connections, 502–504. A 401, 403, 404 or 500 repeats on every attempt, so it is reported at once. Once a call runs out of attempts the network is taken as down and later calls try once: a scan makes hundreds of renders, and waiting 17 s on each would turn a failing run into an hour. The same test tells `diff` that a render failed on the network, not on the values.
 - **The banner** shows only on a terminal: anything piped (CI, scripts) gets plain output, and `version` prints lines a script can parse.
 - **Exit codes** are the contract for CI: `0` nothing at the fail-on level, `1` findings, `2` the analysis could not run.
 
@@ -193,7 +197,7 @@ The Flux reader produces the same target as the Argo one. The field-by-field rul
 
 ## 8. GitHub Actions
 
-Two composite actions in this repository: `guarnz/deadvalues@v0` (`action.yml`) runs deadvalues and reports; `guarnz/deadvalues/setup@v0` (`setup/action.yml`) only installs it. Both run `scripts/action-install.sh`, which downloads the release **binary** for the runner and checks it against `checksums.txt`: faster than pulling the image, and no Docker needed. `setup` is a subdirectory of the same repository, like `actions/cache/restore`, so both share the tag and the install script.
+Two composite actions in this repository: `guarnz/deadvalues@v0` (`action.yml`) runs deadvalues and reports; `guarnz/deadvalues/setup@v0` (`setup/action.yml`) only installs it. Both run `scripts/action-install.sh`, which downloads the release **binary** for the runner and checks it against `checksums.txt`: faster than pulling the image, and no Docker needed. `setup` is a subdirectory of the same repository, like `actions/cache/restore`, so both share the tag and the install script. The binary follows the ref the action runs at, so the script and the binary never come from different releases: a tag installs itself, and a commit SHA, the way Renovate pins actions, installs the release tagged on it, found with `git ls-remote --tags` (no API call, no token).
 
 **The base is the change itself.** On `pull_request` it is `pull_request.base.sha`: the checkout is the merge commit, so the diff is exactly what the pull request changes. On `push` it is `github.event.before`: every commit of the push. A `base` input overrides both. When there is none (first push of a branch, force push, `workflow_dispatch`), every app is scanned and the report says why.
 
@@ -203,7 +207,7 @@ Two composite actions in this repository: `guarnz/deadvalues@v0` (`action.yml`) 
 
 **`args`** runs any deadvalues command with the same report. It is split with `read -ra`, never `eval`, so a value built from pull request data cannot run shell code.
 
-**The report** opens with a GitHub alert (`CAUTION`, `WARNING`, `NOTE`), lists every command with :x:/:warning:/:white_check_mark: and shows the sections with findings. Which commands have findings is read from the **JSON** report with `jq`: the JSON is a stable contract, versioned by `schemaVersion` ([docs/json.md](docs/json.md)), the Markdown is not. The script also reads the format before the envelope, so a newer action works with an older binary. The pull request comment is found by a hidden marker and updated in place; above ~60 KB it is cut with a link to the job summary, because GitHub rejects comments over 65 KB. The run step always exits 0 and a last step fails the job, so the comment is posted even when the check fails.
+**The report** opens with a GitHub alert (`CAUTION`, `WARNING`, `IMPORTANT`, `NOTE`), lists every command with :x:/:warning:/:white_check_mark: and shows the sections with findings. Which commands have findings is read from the **JSON** report with `jq`: the JSON is a stable contract, versioned by `schemaVersion` ([docs/json.md](docs/json.md)), the Markdown is not. The script also reads the format before the envelope, so a newer action works with an older binary. The pull request comment is found by a hidden marker and updated in place; above ~60 KB it is cut with a link to the job summary, because GitHub rejects comments over 65 KB. The run step always exits 0 and a last step fails the job, so the comment is posted even when the check fails.
 
 ```
 Pull request (Renovate: webapp 0.1.0 → 0.2.0)
@@ -325,6 +329,7 @@ Not supported yet:
 | Item | Today |
 |---|---|
 | Flux `chart.spec.valuesFiles` (values files inside the chart package) | a note says those keys are not taken into account |
+| Flux charts from a `Bucket` or an `ExternalArtifact` | listed as not supported yet |
 | Argo CD `ApplicationSet` | not read; the kustomize directories with `helmCharts:` it points at are scanned on their own, named after their path |
 | A chart or `$ref/` value file in a git repository that cannot be fetched, such as a private one without credentials | listed as not analyzed, with the reason |
 | The GitHub Actions on Windows runners | the install script supports Linux and macOS and fails with a clear message |

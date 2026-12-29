@@ -38,6 +38,7 @@ deadvalues diff [dir] [flags]
       --base string        git ref of the "before" side (default: where --head branched from)
       --chart string       local chart directory or .tgz, repo/name from "helm repo add", chart name with --repo, or oci:// reference
       --fail-on string     breaking | pinned | changed | none (default "breaking")
+      --fail-on-error      exit 2 when an app cannot be analyzed; with false it is still reported, and only findings set the exit code (default true)
       --from string        old chart version (default: version in the manifest)
       --head string        git ref of the "after" side (default: your working tree)
   -h, --help               help for diff
@@ -54,17 +55,18 @@ deadvalues diff [dir] [flags]
 ### Options inherited from parent commands
 
 ```
-      --api-versions strings      extra API versions for .Capabilities.APIVersions.Has
-      --cache-dir string          chart cache (default "<user cache dir>/deadvalues")
-      --color string              auto | always | never (default "auto")
-  -c, --config string             path to .deadvalues.yaml (default: repo root)
-      --kube-version string       Kubernetes version for .Capabilities (default: Helm SDK default)
-      --no-cache                  always download charts
-      --no-color                  same as --color=never
-  -o, --output string             table | json | markdown | sarif | github (default "table")
-      --output-file stringArray   write the report to a file in UTF-8 instead of stdout; FORMAT=FILE writes that format and keeps stdout (repeatable)
-  -v, --verbose                   log every render and probe
-  -w, --workers int               concurrent renders (default number of CPUs)
+      --api-versions strings   extra API versions for .Capabilities.APIVersions.Has
+      --cache-dir string       chart cache (default "<user cache dir>/deadvalues")
+      --color string           auto | always | never (default "auto")
+  -c, --config string          path to .deadvalues.yaml (default: repo root)
+      --kube-version string    Kubernetes version for .Capabilities (default: Helm SDK default)
+      --no-cache               always download charts
+      --no-color               same as --color=never
+  -o, --output strings         table | json | markdown | sarif | github; several, comma-separated, with --report (default [table])
+      --report                 write json, markdown and sarif, or those in -o, to <command>-<date>.<ext> in the current directory
+      --report-path string     write the report files here instead: a directory, a base name, or a file name when there is one file format (implies --report)
+  -v, --verbose                log every render and probe
+  -w, --workers int            concurrent renders (default number of CPUs)
 ```
 
 ### SEE ALSO

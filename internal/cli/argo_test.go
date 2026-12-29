@@ -196,6 +196,31 @@ spec:
 	}
 }
 
+func TestArgoNeverUpgrades(t *testing.T) {
+	root := t.TempDir()
+	upgradeChart(t, filepath.Join(root, "charts", "hooks"))
+	file := filepath.Join(root, "apps", "web.yaml")
+	writeFile(t, file, `apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: web
+spec:
+  source:
+    repoURL: https://example.com/repo
+    path: charts/hooks
+    helm:
+      values: |
+        password: secret
+        hook:
+          enabled: false
+`)
+	out, _ := runCLI(t, "check", "--app", file, "--repo-root", root, "-o", "json", "--fail-on", "none")
+	_, keys := statuses(t, out)
+	if s := keys["hook.enabled"].Status; !strings.HasPrefix(s, "DEAD") {
+		t.Errorf("hook.enabled = %s: Argo CD renders as helm template, so an upgrade never reads it", s)
+	}
+}
+
 func TestLocalChartWithoutItsDependencies(t *testing.T) {
 	srv := helmRepo(t)
 	for _, tt := range []struct{ repository, want, note string }{
@@ -421,6 +446,54 @@ spec:
 	rep := keys["replicas"]
 	if rep.Status != "ALIVE" || len(rep.Origins) != 2 || !strings.HasSuffix(rep.Origins[1].File, "apps/web/kustomization.yaml") || rep.Origins[1].Line != 8 {
 		t.Errorf("replicas = %+v, want ALIVE, set in values.yaml and overridden by valuesInline at kustomization.yaml:8", rep)
+	}
+}
+
+func TestKustomizeHelmChartsByNameAndRelativeRoot(t *testing.T) {
+	root := t.TempDir()
+	copyDir(t, casesChart, filepath.Join(root, "charts", "cases"))
+	data, _ := os.ReadFile(casesValues)
+	writeFile(t, filepath.Join(root, "apps", "logs", "values.yaml"), string(data))
+	chart := func(release string) string {
+		return "  - name: cases\n    releaseName: " + release + "\n    valuesFile: values.yaml\n"
+	}
+	writeFile(t, filepath.Join(root, "apps", "logs", "kustomization.yaml"), "helmGlobals:\n  chartHome: ../../charts\nhelmCharts:\n"+chart("loki")+chart("agent"))
+	apps := func(args ...string) []string {
+		t.Helper()
+		out, _ := runCLI(t, append([]string{"scan", "-o", "json", "--fail-on", "none"}, args...)...)
+		var checks []jsonCheck
+		if err := decodeReport(out, &checks); err != nil {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+		var names []string
+		for _, c := range checks {
+			names = append(names, c.App)
+		}
+		sort.Strings(names)
+		return names
+	}
+	for _, tt := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{root, "--repo-root", root}, []string{"apps/logs/agent", "apps/logs/loki"}},
+		{[]string{root, "--repo-root", root, "--only", "apps/logs/loki"}, []string{"apps/logs/loki"}},
+		{[]string{root, "--repo-root", root, "--only", "apps/logs"}, []string{"apps/logs/agent", "apps/logs/loki"}},
+		{[]string{root, "--repo-root", root, "--skip", "apps/logs/agent"}, []string{"apps/logs/loki"}},
+	} {
+		if got := apps(tt.args...); !slices.Equal(got, tt.want) {
+			t.Errorf("%v: apps %v, want %v", tt.args[2:], got, tt.want)
+		}
+	}
+	t.Chdir(root)
+	if got := apps("apps/logs", "--repo-root", "."); !slices.Equal(got, []string{"apps/logs/agent", "apps/logs/loki"}) {
+		t.Errorf("a relative --repo-root finds %v", got)
+	}
+
+	out, code := runCLI(t, "check", "--app", filepath.Join("apps", "logs", "kustomization.yaml"), "-o", "json", "--fail-on", "none")
+	var checks []jsonCheck
+	if err := decodeReport(out, &checks); err != nil || code != 0 || len(checks) != 2 {
+		t.Errorf("check --app on the kustomization checks both charts (exit %d, %v):\n%s", code, err, out)
 	}
 }
 

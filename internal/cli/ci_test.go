@@ -36,7 +36,7 @@ func TestDiffMarkdownAndGithub(t *testing.T) {
 		t.Fatalf("exit %d, want 1 (breaking)\n%s", code, out)
 	}
 	for _, want := range []string{
-		"— cases 0.1.0 → 0.2.0",
+		"— cases 0.1.0 → 0.2.0, app 1.20.1 → 2.0.4 (major)",
 		"| Change | Key | Detail | Source |",
 		"| **BREAKING** | `labels.team` | ALIVE → DEAD |",
 		"| PINNED | `service.type` |",
@@ -46,6 +46,19 @@ func TestDiffMarkdownAndGithub(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("markdown is missing %q:\n%s", want, out)
 		}
+	}
+
+	out, _ = runCLI(t, args...)
+	if !strings.Contains(out, "cases 0.1.0 → 0.2.0  ·  app 1.20.1 → 2.0.4 (major)") {
+		t.Errorf("the table header is missing the app version:\n%s", out)
+	}
+	out, _ = runCLI(t, append(args, "-o", "json")...)
+	if !strings.Contains(out, `"appVersion": {
+        "from": "1.20.1",
+        "to": "2.0.4",
+        "major": true
+      },`) {
+		t.Errorf("the JSON is missing the app version:\n%s", out)
 	}
 
 	out, _ = runCLI(t, append(args, "-o", "github")...)
@@ -421,5 +434,39 @@ spec:
 	out, _ = runCLI(t, "scan", dir, "--repo-root", root, "-o", "github")
 	if !strings.Contains(out, "::error ") || !strings.Contains(out, "title=deadvalues%3A broken::") {
 		t.Errorf("github output must annotate the failed target:\n%s", out)
+	}
+
+	if out, code := runCLI(t, "scan", dir, "--repo-root", root, "--fail-on-error=false"); code != 0 || !strings.Contains(out, "broken") {
+		t.Errorf("with --fail-on-error=false the error is reported and exits 0, got %d\n%s", code, out)
+	}
+	cfg := filepath.Join(t.TempDir(), ".deadvalues.yaml")
+	writeFile(t, cfg, "failOnError: false\n")
+	if _, code := runWithConfig(t, cfg, "scan", dir, "--repo-root", root); code != 0 {
+		t.Errorf("failOnError: false in the config exits 0, got %d", code)
+	}
+	if _, code := runWithConfig(t, cfg, "scan", dir, "--repo-root", root, "--fail-on-error"); code != 2 {
+		t.Errorf("--fail-on-error overrides the config: exit %d, want 2", code)
+	}
+
+	writeFile(t, filepath.Join(root, "values", "cases.yaml"), mustRead(t, casesValues))
+	writeFile(t, filepath.Join(root, "apps", "good.yaml"), `apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: good
+spec:
+  sources:
+    - repoURL: https://example.com/repo
+      ref: values
+    - repoURL: https://example.com/repo
+      path: charts/cases
+      helm:
+        valueFiles:
+          - $values/values/cases.yaml
+`)
+	if out, code := runCLI(t, "scan", dir, "--repo-root", root, "--fail-on-error=false"); code != 1 {
+		t.Errorf("findings still exit 1 with --fail-on-error=false, got %d\n%s", code, out)
+	}
+	if _, code := runCLI(t, "scan", dir, "--repo-root", root, "--fail-on-error=false", "--fail-on", "false"); code != 0 {
+		t.Errorf("--fail-on false is none: exit %d, want 0", code)
 	}
 }

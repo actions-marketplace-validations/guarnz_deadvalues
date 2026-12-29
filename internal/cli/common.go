@@ -14,6 +14,7 @@ import (
 	"github.com/guarnz/deadvalues/internal/probe"
 	"github.com/guarnz/deadvalues/internal/render"
 	"github.com/guarnz/deadvalues/internal/report"
+	"github.com/guarnz/deadvalues/internal/retry"
 	"github.com/guarnz/deadvalues/internal/source"
 	"github.com/guarnz/deadvalues/internal/values"
 )
@@ -77,6 +78,8 @@ type job struct {
 	skipCRDs bool
 	// skipSchema is set when the app renders without checking values.schema.json.
 	skipSchema bool
+	// installOnly is set when the app is always rendered as helm template does, as by Argo CD.
+	installOnly bool
 }
 
 func (g *globals) jobs(t *targetFlags) ([]job, error) {
@@ -84,6 +87,9 @@ func (g *globals) jobs(t *targetFlags) ([]job, error) {
 	case t.app != "" && t.chart != "":
 		return nil, usageErr("--app and --chart are mutually exclusive")
 	case t.app != "":
+		if jobs, err := g.repoJobs(t.app, t); err != nil || len(jobs) > 0 {
+			return jobs, err
+		}
 		return g.manifestJobs(t.app, t)
 	case t.chart == "" && len(t.values) > 0:
 		return g.valuesJobs(t)
@@ -210,6 +216,14 @@ func (g *globals) analyze(ctx context.Context, j job, ref source.Ref) (*analysis
 	if len(apis) > 0 || len(declared) > 0 {
 		keepBootstrapKeys(withoutAPIs, r, j.vals.Values, res)
 	}
+	if !j.installOnly && r.UsesUpgrade() {
+		keepUpgradeKeys(r, j.vals.Values, res)
+	}
+	for i, f := range res.Findings {
+		if f.Status == probe.Dead {
+			res.Findings[i].ReadIn, res.Findings[i].Unread = r.Mention(f.Path)
+		}
+	}
 	a := &analysis{renderer: r, defaults: defaults, result: res, took: time.Since(start)}
 
 	dead, needsAPI := false, false
@@ -247,27 +261,37 @@ func (e *renderError) Unwrap() error { return e.err }
 // networkFailure reports whether a render failed on the network, as a schema whose $ref is
 // downloaded, and not on the values.
 func networkFailure(err error) bool {
-	msg := err.Error()
-	for _, s := range []string{"HTTP request failed", "dial tcp", "connection refused", "no such host", "i/o timeout", "network is unreachable", "TLS handshake"} {
-		if strings.Contains(msg, s) {
-			return true
-		}
-	}
-	return false
+	return retry.Transient(err) || strings.Contains(err.Error(), "HTTP request failed")
 }
 
 // keepBootstrapKeys revives dead keys that matter while a CRD is not there yet, such as
 // cilium's trustCRDsExist on a first install: they are idle on a running cluster, not dead.
 func keepBootstrapKeys(without, with *render.Renderer, vals map[string]interface{}, res *probe.Result) {
+	withAPIs := renderFunc(with)
+	// A failure that the APIs do not fix, as a schema that needs the key, is not about the CRD.
+	reviveDeadKeys(renderFunc(without), vals, res, func(mutated map[string]interface{}) bool {
+		_, err := withAPIs(mutated)
+		return err == nil
+	})
+}
+
+// keepUpgradeKeys revives dead keys that only an upgrade reads, such as openebs' preUpgradeHook:
+// Flux and helm upgrade render them, helm template does not.
+func keepUpgradeKeys(r *render.Renderer, vals map[string]interface{}, res *probe.Result) {
+	reviveDeadKeys(renderFunc(r.AsUpgrade()), vals, res, func(map[string]interface{}) bool { return true })
+}
+
+// reviveDeadKeys marks alive each dead key whose removal changes what other renders, or breaks
+// it when breaks agrees; nothing changes when other cannot render the values at all.
+func reviveDeadKeys(other probe.RenderFunc, vals map[string]interface{}, res *probe.Result, breaks func(map[string]interface{}) bool) {
 	if !slices.ContainsFunc(res.Findings, func(f probe.Finding) bool { return f.Status == probe.Dead }) {
 		return
 	}
-	withoutAPIs, withAPIs := renderFunc(without), renderFunc(with)
-	base, err := withoutAPIs(values.CopyMap(vals))
+	base, err := other(values.CopyMap(vals))
 	if err != nil {
 		return
 	}
-	again, err := withoutAPIs(values.CopyMap(vals))
+	again, err := other(values.CopyMap(vals))
 	if err != nil {
 		return
 	}
@@ -278,15 +302,12 @@ func keepBootstrapKeys(without, with *render.Renderer, vals map[string]interface
 		}
 		mutated := values.CopyMap(vals)
 		values.Delete(mutated, f.Path)
-		snap, err := withoutAPIs(values.CopyMap(mutated))
+		snap, err := other(values.CopyMap(mutated))
 		if err == nil && compare.Equal(base, snap, noise) {
 			continue
 		}
-		// A failure that the APIs do not fix, as a schema that needs the key, is not about the CRD.
-		if err != nil {
-			if _, err := withAPIs(mutated); err != nil {
-				continue
-			}
+		if err != nil && !breaks(mutated) {
+			continue
 		}
 		res.Findings[i].Status = probe.Alive
 	}
@@ -300,8 +321,8 @@ func displayPaths(paths [][]string) string {
 	return strings.Join(out, ", ")
 }
 
-func (g *globals) ignorer(app string) func([]string) bool {
-	return func(path []string) bool { return g.cfg.Ignored(app, path) }
+func (g *globals) ignorer(app, chart string) func([]string) bool {
+	return func(path []string) bool { return g.cfg.Ignored(app, chart, path) }
 }
 
 func (g *globals) check(ctx context.Context, j job) *report.Check {
@@ -321,7 +342,7 @@ func (g *globals) check(ctx context.Context, j job) *report.Check {
 		c.AppFile = j.appFile
 		return c
 	}
-	c := report.NewCheck(j.name, j.appFile, a.renderer.Label(), j.vals, a.result, g.ignorer(j.app), a.took)
+	c := report.NewCheck(j.name, j.appFile, a.renderer.Label(), j.vals, a.result, g.ignorer(j.app, a.renderer.Name()), a.took)
 	c.Notes = append(append([]string{}, j.notes...), a.notes...)
 	if j.only != nil {
 		c.Restrict(j.only, normPath)
@@ -329,19 +350,13 @@ func (g *globals) check(ctx context.Context, j job) *report.Check {
 	return c
 }
 
-func checkExit(reports []*report.Check, failOn string) error {
-	problems, failed := 0, false
+func (g *globals) checkExit(reports []*report.Check, failOn string, failOnError bool) error {
+	problems, failed := 0, 0
 	for _, r := range reports {
 		if r.Error != "" {
-			failed = true
+			failed++
 		}
 		problems += r.Problems(failOn)
 	}
-	switch {
-	case failed:
-		return &exitError{code: 2}
-	case problems > 0:
-		return &exitError{code: 1}
-	}
-	return nil
+	return g.exit(failed, problems, failOnError)
 }
